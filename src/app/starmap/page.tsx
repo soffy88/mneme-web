@@ -9,15 +9,21 @@ import raw from './starmap-data.json';
 // 署名：Word Atlas contributors — CC BY 4.0。
 // 本页为 Canvas 2D 自研实现，未复制 word-atlas 的 WebGL 着色器代码。
 // 数据：mneme_test.prereq_edge 已批准边 1,290 条 + 生产库只读 KU（见 README）。
-// 状态为占位映射（见 README），不是真实掌握度；接线后由 BKT/FSRS 数据驱动。
+// 状态为真实映射（见 README）：BKT p_mastery>=0.7 或 FSRS 稳定度>=21 天为已掌握；
+// 有 kc_mastery 行但未达标为学习中；无行为未学。BKT 为掌握裁决源，FSRS 为复测排期口径，
+// 卡片内分开标注两个原始值；二者不一致时解读以 BKT 为准。
 // 本页不改动 /placement、/placement/prereq 任何逻辑，不请求后端接口。
 // ---------------------------------------------------------------------------
 
 type Stage = 'primary' | 'junior' | 'senior';
 type StateKey = 'mastered' | 'learning' | 'unlearned';
+type Mastery = {
+  p_mastery: number; n_attempts: number; fsrs_stability: number;
+  fsrs_state: number; source: string;
+};
 type Node = {
   id: string; name: string; grade: string; stage: Stage;
-  subject: string; textbook_id: string;
+  subject: string; textbook_id: string; mastery: Mastery | null;
 };
 type Edge = { from: string; to: string; strength: string };
 
@@ -26,9 +32,9 @@ const NODES = DATA.nodes;
 const EDGES = DATA.edges;
 
 const STATE_META: Record<StateKey, { label: string; color: string; dim: string }> = {
-  mastered: { label: '已掌握（占位）', color: '#ffd970', dim: 'rgba(255,217,112,0.25)' },
-  learning: { label: '学习中（占位）', color: '#5cc8ff', dim: 'rgba(92,200,255,0.25)' },
-  unlearned: { label: '未学 · 星尘（占位）', color: '#7d8aa5', dim: 'rgba(125,138,165,0.20)' },
+  mastered: { label: '已掌握', color: '#ffd970', dim: 'rgba(255,217,112,0.25)' },
+  learning: { label: '学习中', color: '#5cc8ff', dim: 'rgba(92,200,255,0.25)' },
+  unlearned: { label: '未学 · 星尘', color: '#7d8aa5', dim: 'rgba(125,138,165,0.20)' },
 };
 const STAGE_META: Record<Stage, { label: string }> = {
   primary: { label: '小学' },
@@ -47,25 +53,26 @@ function gradeLabel(g: string): string {
   if (n >= 1) return `${n}年级`;
   return g;
 }
-// 占位状态：只由已批边图结构决定，与真实掌握度无关（接线点见 README）。
-// 入度 0（无已批先修）→ 已掌握；出度 0 且入度 > 0（最末端目标）→ 未学；其余 → 学习中。
-const INDEG = new Map<string, number>();
-const OUTDEG = new Map<string, number>();
+// 真实状态（接线点唯一替换处，见 README）：只由 kc_mastery 行决定，与边图结构无关。
+// 已掌握：BKT p_mastery >= 0.7（services/learner_model.py MASTERED 单源）
+//   或 FSRS fsrs_card_json.stability >= 21 天（vocab 线既有口径）；并集点亮，
+//   但卡片内分开标注两个原始值，二者不一致时解读以 BKT 为准（FSRS 只说明复测间隔已拉长）。
+// 学习中：有 kc_mastery 行，但两项阈值均未达标。未学：无 kc_mastery 行。
+// 本静态导出不含 student_id；每涉边 KU 至多 1 行，故未做跨学生聚合（生产端点必须按登录学生取数）。
 const PREREQS = new Map<string, string[]>();
 const DEPENDENTS = new Map<string, string[]>();
 for (const e of EDGES) {
-  INDEG.set(e.to, (INDEG.get(e.to) ?? 0) + 1);
-  OUTDEG.set(e.from, (OUTDEG.get(e.from) ?? 0) + 1);
   (PREREQS.get(e.to) ?? PREREQS.set(e.to, []).get(e.to)!).push(e.from);
   (DEPENDENTS.get(e.from) ?? DEPENDENTS.set(e.from, []).get(e.from)!).push(e.to);
 }
-function placeholderState(id: string): StateKey {
-  if ((INDEG.get(id) ?? 0) === 0) return 'mastered';
-  if ((OUTDEG.get(id) ?? 0) === 0) return 'unlearned';
+function realState(n: Node): StateKey {
+  const m = n.mastery;
+  if (!m) return 'unlearned';
+  if (m.p_mastery >= 0.7 || m.fsrs_stability >= 21) return 'mastered';
   return 'learning';
 }
 const BY_ID = new Map(NODES.map((n) => [n.id, n]));
-const STATE_OF = new Map(NODES.map((n) => [n.id, placeholderState(n.id)]));
+const STATE_OF = new Map(NODES.map((n) => [n.id, realState(n)]));
 
 function hashStr(s: string): number {
   let h = 2166136261;
@@ -272,8 +279,9 @@ export default function StarmapPage() {
         本页为 Canvas 2D 自研实现，未复制其 WebGL 着色器代码。
       </p>
       <p style={{ fontSize: 13, background: '#1e293b', border: '1px solid #334155', borderRadius: 8, padding: '10px 12px', margin: '0 0 12px' }}>
-        ⚠ 状态为占位映射（入度 0 → 已掌握；出度 0 → 未学；其余 → 学习中），仅用于演示布局与交互，
-        不是真实掌握度。接线后由 BKT / FSRS 数据驱动（接线点见本目录 README）。
+        真实掌握口径：已掌握 = BKT p_mastery ≥ 0.7 或 FSRS 稳定度 ≥ 21 天；学习中 = 有 kc_mastery 记录但未达标；
+        未学 = 无 kc_mastery 记录。BKT 为掌握裁决源，FSRS 为复测排期口径，卡片内分开标注；二者不一致时以 BKT 为准。
+        数据缺口：测试库涉边 KU 掌握记录为 0 条，生产库只读补 2 条，故 1,185 个 KU 显示为未学（无记录不等于从未接触）。
       </p>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, fontSize: 13 }}>
         <span>节点 {NODES.length} · 已批边 {EDGES.length}</span>
@@ -293,9 +301,9 @@ export default function StarmapPage() {
         <label style={{ fontSize: 13 }}>状态
           <select value={stateFilter} onChange={(e) => setStateFilter(e.target.value as 'all' | StateKey)} style={{ marginLeft: 6 }}>
             <option value="all">全部</option>
-            <option value="mastered">已掌握（占位）</option>
-            <option value="learning">学习中（占位）</option>
-            <option value="unlearned">未学（占位）</option>
+            <option value="mastered">已掌握</option>
+            <option value="learning">学习中</option>
+            <option value="unlearned">未学</option>
           </select>
         </label>
         <label style={{ fontSize: 13 }}>搜索
@@ -351,6 +359,13 @@ export default function StarmapPage() {
             {gradeLabel(selected.grade)} · {STAGE_META[selected.stage].label} · {selected.subject} · 教材 {selected.textbook_id}
             {' '}· <span style={{ color: STATE_META[STATE_OF.get(selected.id)!].color }}>{STATE_META[STATE_OF.get(selected.id)!].label}</span>
           </p>
+          <p style={{ fontSize: 13, margin: '0 0 8px' }}>
+            {selected.mastery ? (
+              <>真实掌握：BKT p = {selected.mastery.p_mastery.toFixed(3)}（掌握阈值 0.7）· FSRS 稳定度 {selected.mastery.fsrs_stability} 天（阈值 21 天）· 作答 {selected.mastery.n_attempts} 次 · 来源：生产库只读 SELECT（测试库无此 KU 记录）</>
+            ) : (
+              <>真实掌握：无 kc_mastery 记录（测试库与生产库只读查询均无此 KU 行），故显示为未学；无记录不等于从未接触，仅表示尚无作答 / 复习记录。</>
+            )}
+          </p>
           <p style={{ fontSize: 12, color: '#64748b', margin: '0 0 8px' }}>KU id：{selected.id}</p>
           <h3 style={{ fontSize: 14 }}>先修（{selPrereqs.length}）</h3>
           {selPrereqs.length === 0 ? <p style={{ fontSize: 13 }}>无已批先修（学习起点）。</p> : (
@@ -381,7 +396,7 @@ export default function StarmapPage() {
       )}
       <footer style={{ fontSize: 12, color: '#64748b', marginTop: 16 }}>
         原型数据：starmap-data.json（已批边 1,290 条；涉边 KU 1,187 个；23 本教材规范 KU 共 2,402 条，导出时只含涉边 KU）。
-        灵感与署名：Word Atlas contributors — CC BY 4.0。状态占位规则与接线点见本目录 README.md。
+        灵感与署名：Word Atlas contributors — CC BY 4.0。真实掌握口径（BKT 0.7 / FSRS 21 天）与数据缺口见本目录 README.md。
       </footer>
     </main>
   );
