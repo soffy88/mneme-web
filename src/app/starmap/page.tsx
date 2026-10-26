@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import raw from './starmap-data.json';
+import { authHeader } from '@/lib/auth-store';
+import { MNEME_API_BASE } from '@/lib/env';
 
 // ---------------------------------------------------------------------------
 // Word Atlas 优点吸收之星图可视化 · Mneme 先修图谱原型（C 线，前端原型）
@@ -12,18 +14,23 @@ import raw from './starmap-data.json';
 // 状态为真实映射（见 README）：BKT p_mastery>=0.7 或 FSRS 稳定度>=21 天为已掌握；
 // 有 kc_mastery 行但未达标为学习中；无行为未学。BKT 为掌握裁决源，FSRS 为复测排期口径，
 // 卡片内分开标注两个原始值；二者不一致时解读以 BKT 为准。
-// 本页不改动 /placement、/placement/prereq 任何逻辑，不请求后端接口。
+// 本页不改动 /placement、/placement/prereq 任何逻辑。
+// 状态来源（部署第 2 步起）：后端 POST /v1/starmap/mastery，按登录学生取数。
+// starmap-data.json 只提供图结构骨架（节点/边），不再含任何个人掌握状态；
+// 接口失败或未登录时页面只显示「暂无个人掌握数据」，绝不回退到静态数据。
 // ---------------------------------------------------------------------------
 
 type Stage = 'primary' | 'junior' | 'senior';
-type StateKey = 'mastered' | 'learning' | 'unlearned';
-type Mastery = {
-  p_mastery: number; n_attempts: number; fsrs_stability: number;
-  fsrs_state: number; source: string;
+type StateKey = 'mastered' | 'learning' | 'unlearned' | 'unknown';
+// 后端 POST /v1/starmap/mastery 的单条返回（只属于当前登录学生本人）。
+type ApiMastery = {
+  ku_id: string; bkt_p_mastery: number | null; fsrs_stability_days: number | null;
+  status: string; mastery_basis: string | null;
 };
+// 图结构骨架：节点不再带 mastery（个人状态一律来自接口，见文件头）。
 type Node = {
   id: string; name: string; grade: string; stage: Stage;
-  subject: string; textbook_id: string; mastery: Mastery | null;
+  subject: string; textbook_id: string;
 };
 type Edge = { from: string; to: string; strength: string };
 
@@ -35,6 +42,8 @@ const STATE_META: Record<StateKey, { label: string; color: string; dim: string }
   mastered: { label: '已掌握', color: '#ffd970', dim: 'rgba(255,217,112,0.25)' },
   learning: { label: '学习中', color: '#5cc8ff', dim: 'rgba(92,200,255,0.25)' },
   unlearned: { label: '未学 · 星尘', color: '#7d8aa5', dim: 'rgba(125,138,165,0.20)' },
+  // 个人数据不可用时（未登录 / 接口失败）的中性态：不是“未学”，只是无数据。
+  unknown: { label: '暂无个人掌握数据', color: '#475569', dim: 'rgba(71,85,105,0.20)' },
 };
 const STAGE_META: Record<Stage, { label: string }> = {
   primary: { label: '小学' },
@@ -53,26 +62,24 @@ function gradeLabel(g: string): string {
   if (n >= 1) return `${n}年级`;
   return g;
 }
-// 真实状态（接线点唯一替换处，见 README）：只由 kc_mastery 行决定，与边图结构无关。
+// 真实状态（接线点唯一替换处，见 README）：只由接口返回的个人掌握数据决定。
 // 已掌握：BKT p_mastery >= 0.7（services/learner_model.py MASTERED 单源）
 //   或 FSRS fsrs_card_json.stability >= 21 天（vocab 线既有口径）；并集点亮，
 //   但卡片内分开标注两个原始值，二者不一致时解读以 BKT 为准（FSRS 只说明复测间隔已拉长）。
 // 学习中：有 kc_mastery 行，但两项阈值均未达标。未学：无 kc_mastery 行。
-// 本静态导出不含 student_id；每涉边 KU 至多 1 行，故未做跨学生聚合（生产端点必须按登录学生取数）。
+// 状态判定在后端完成，前端只做后端 status 文案到渲染键的映射，不再本地算阈值。
+const STATUS_TO_KEY: Record<string, StateKey> = {
+  '掌握': 'mastered',
+  '学习中': 'learning',
+  '未学': 'unlearned',
+};
 const PREREQS = new Map<string, string[]>();
 const DEPENDENTS = new Map<string, string[]>();
 for (const e of EDGES) {
   (PREREQS.get(e.to) ?? PREREQS.set(e.to, []).get(e.to)!).push(e.from);
   (DEPENDENTS.get(e.from) ?? DEPENDENTS.set(e.from, []).get(e.from)!).push(e.to);
 }
-function realState(n: Node): StateKey {
-  const m = n.mastery;
-  if (!m) return 'unlearned';
-  if (m.p_mastery >= 0.7 || m.fsrs_stability >= 21) return 'mastered';
-  return 'learning';
-}
 const BY_ID = new Map(NODES.map((n) => [n.id, n]));
-const STATE_OF = new Map(NODES.map((n) => [n.id, realState(n)]));
 
 function hashStr(s: string): number {
   let h = 2166136261;
@@ -93,6 +100,47 @@ export default function StarmapPage() {
   const [view, setView] = useState<'canvas' | 'list'>('canvas');
   const [canvasOk, setCanvasOk] = useState(true);
   const [size, setSize] = useState({ w: 900, h: 640 });
+  // 个人掌握数据：null = 尚未取到（加载中或不可用），与“已取到但某 KU 无行”严格区分。
+  const [masteryMap, setMasteryMap] = useState<Map<string, ApiMastery> | null>(null);
+  const [masteryState, setMasteryState] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+
+  // 页面加载时按登录学生调接口取数；失败/未登录时只置 unavailable，绝不回退静态数据。
+  useEffect(() => {
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30000);
+    (async () => {
+      try {
+        const res = await fetch(`${MNEME_API_BASE}/v1/starmap/mastery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeader() },
+          body: JSON.stringify({ ku_ids: NODES.map((n) => n.id) }),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { items?: ApiMastery[] };
+        if (cancelled) return;
+        const m = new Map<string, ApiMastery>();
+        for (const it of data.items ?? []) m.set(it.ku_id, it);
+        setMasteryMap(m);
+        setMasteryState('ready');
+      } catch {
+        if (!cancelled) { setMasteryMap(null); setMasteryState('unavailable'); }
+      } finally { clearTimeout(timer); }
+    })();
+    return () => { cancelled = true; ctrl.abort(); clearTimeout(timer); };
+  }, []);
+
+  // 渲染用状态表：数据未到时全部为 unknown（中性灰），不谎称为未学。
+  const STATE_OF = useMemo(() => {
+    const map = new Map<string, StateKey>();
+    for (const n of NODES) {
+      if (!masteryMap) { map.set(n.id, 'unknown'); continue; }
+      const m = masteryMap.get(n.id);
+      map.set(n.id, m ? (STATUS_TO_KEY[m.status] ?? 'unknown') : 'unlearned');
+    }
+    return map;
+  }, [masteryMap]);
 
   const filtered = useMemo(() => {
     const q = query.trim();
@@ -102,7 +150,7 @@ export default function StarmapPage() {
       if (q && !n.name.includes(q) && !n.id.includes(q)) return false;
       return true;
     });
-  }, [stageFilter, stateFilter, query]);
+  }, [stageFilter, stateFilter, query, STATE_OF]);
   const filteredIds = useMemo(() => new Set(filtered.map((n) => n.id)), [filtered]);
 
   const draw = useCallback(() => {
@@ -168,7 +216,7 @@ export default function StarmapPage() {
       const meta = STATE_META[st];
       const dimmed = !filteredIds.has(p.node.id);
       ctx.globalAlpha = dimmed ? 0.15 : 1;
-      if (st === 'unlearned') {
+      if (st === 'unlearned' || st === 'unknown') {
         ctx.fillStyle = meta.color;
         ctx.beginPath();
         ctx.arc(p.x, p.y, 1.8, 0, Math.PI * 2);
@@ -222,7 +270,7 @@ export default function StarmapPage() {
         ctx.stroke();
       }
     }
-  }, [size, filteredIds, selectedId]);
+  }, [size, filteredIds, selectedId, STATE_OF]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -253,13 +301,16 @@ export default function StarmapPage() {
   }
 
   const selected = selectedId ? BY_ID.get(selectedId) ?? null : null;
+  const selMastery = (selected && masteryState === 'ready' && masteryMap)
+    ? (masteryMap.get(selected.id) ?? null)
+    : null;
   const selPrereqs = selectedId ? (PREREQS.get(selectedId) ?? []) : [];
   const selDeps = selectedId ? (DEPENDENTS.get(selectedId) ?? []) : [];
   const counts = useMemo(() => {
-    const c: Record<StateKey, number> = { mastered: 0, learning: 0, unlearned: 0 };
+    const c: Record<StateKey, number> = { mastered: 0, learning: 0, unlearned: 0, unknown: 0 };
     for (const n of NODES) c[STATE_OF.get(n.id)!] += 1;
     return c;
-  }, []);
+  }, [STATE_OF]);
   const listByGrade = useMemo(() => {
     const m = new Map<number, Node[]>();
     for (const n of filtered) {
@@ -281,13 +332,26 @@ export default function StarmapPage() {
       <p style={{ fontSize: 13, background: '#1e293b', border: '1px solid #334155', borderRadius: 8, padding: '10px 12px', margin: '0 0 12px' }}>
         真实掌握口径：已掌握 = BKT p_mastery ≥ 0.7 或 FSRS 稳定度 ≥ 21 天；学习中 = 有 kc_mastery 记录但未达标；
         未学 = 无 kc_mastery 记录。BKT 为掌握裁决源，FSRS 为复测排期口径，卡片内分开标注；二者不一致时以 BKT 为准。
-        数据缺口：测试库涉边 KU 掌握记录为 0 条，生产库只读补 2 条，故 1,185 个 KU 显示为未学（无记录不等于从未接触）。
+        状态只来自后端 POST /v1/starmap/mastery（按当前登录学生取数）；静态文件只提供图结构，不含个人数据。
       </p>
+      {masteryState === 'unavailable' && (
+        <p style={{ fontSize: 14, background: '#451a1a', border: '1px solid #7f1d1d', borderRadius: 8, padding: '10px 12px', margin: '0 0 12px', color: '#fecaca' }}>
+          暂无个人掌握数据（未登录，或个人掌握接口不可用）。本页不使用任何静态掌握数据代替，图上节点仅为结构骨架。
+        </p>
+      )}
+      {masteryState === 'loading' && (
+        <p style={{ fontSize: 13, color: '#94a3b8', margin: '0 0 12px' }}>正在加载个人掌握数据…</p>
+      )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12, fontSize: 13 }}>
         <span>节点 {NODES.length} · 已批边 {EDGES.length}</span>
-        {(Object.keys(STATE_META) as StateKey[]).map((k) => (
-          <span key={k} style={{ color: STATE_META[k].color }}>● {STATE_META[k].label} {counts[k]}</span>
-        ))}
+        {masteryState === 'ready' && (
+          <>
+            <span style={{ color: '#94a3b8' }}>当前登录学生的个人掌握数据：</span>
+            {(['mastered', 'learning', 'unlearned'] as StateKey[]).map((k) => (
+              <span key={k} style={{ color: STATE_META[k].color }}>● {STATE_META[k].label} {counts[k]}</span>
+            ))}
+          </>
+        )}
       </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
         <label style={{ fontSize: 13 }}>学段
@@ -360,10 +424,15 @@ export default function StarmapPage() {
             {' '}· <span style={{ color: STATE_META[STATE_OF.get(selected.id)!].color }}>{STATE_META[STATE_OF.get(selected.id)!].label}</span>
           </p>
           <p style={{ fontSize: 13, margin: '0 0 8px' }}>
-            {selected.mastery ? (
-              <>真实掌握：BKT p = {selected.mastery.p_mastery.toFixed(3)}（掌握阈值 0.7）· FSRS 稳定度 {selected.mastery.fsrs_stability} 天（阈值 21 天）· 作答 {selected.mastery.n_attempts} 次 · 来源：生产库只读 SELECT（测试库无此 KU 记录）</>
+            {masteryState !== 'ready' ? (
+              <>暂无个人掌握数据（未登录，或个人掌握接口不可用）。</>
+            ) : selMastery ? (
+              <>个人掌握（当前登录学生）：BKT p = {selMastery.bkt_p_mastery === null ? '—' : selMastery.bkt_p_mastery.toFixed(3)}（掌握阈值 0.7）
+                · FSRS 稳定度 {selMastery.fsrs_stability_days === null ? '—' : selMastery.fsrs_stability_days} 天（阈值 21 天）
+                {selMastery.mastery_basis === 'fsrs' && ' · 仅 FSRS 侧达标：复测间隔已拉长，但 BKT 裁决未通过，解读以 BKT 为准'}
+              </>
             ) : (
-              <>真实掌握：无 kc_mastery 记录（测试库与生产库只读查询均无此 KU 行），故显示为未学；无记录不等于从未接触，仅表示尚无作答 / 复习记录。</>
+              <>个人掌握（当前登录学生）：无 kc_mastery 记录，故显示为未学；无记录不等于从未接触，仅表示尚无作答 / 复习记录。</>
             )}
           </p>
           <p style={{ fontSize: 12, color: '#64748b', margin: '0 0 8px' }}>KU id：{selected.id}</p>
@@ -395,7 +464,8 @@ export default function StarmapPage() {
         </section>
       )}
       <footer style={{ fontSize: 12, color: '#64748b', marginTop: 16 }}>
-        原型数据：starmap-data.json（已批边 1,290 条；涉边 KU 1,187 个；23 本教材规范 KU 共 2,402 条，导出时只含涉边 KU）。
+        图结构骨架：starmap-data.json（已批边 1,290 条；涉边 KU 1,187 个；不含任何个人掌握状态）。
+        个人状态来自后端 POST /v1/starmap/mastery（按当前登录学生取数）；接口不可用时只显示「暂无个人掌握数据」，不回退静态数据。
         灵感与署名：Word Atlas contributors — CC BY 4.0。真实掌握口径（BKT 0.7 / FSRS 21 天）与数据缺口见本目录 README.md。
       </footer>
     </main>
