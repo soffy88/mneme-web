@@ -274,6 +274,10 @@ function PrereqInner() {
       <button type="button" className="mn-btn-secondary" onClick={() => { setState(null); setLast(null); setAnswer(''); setErr(null); }}>
         {report?.finished ? '再诊断一个知识点' : '放弃，换一个知识点'}
       </button>
+      <p style={{ fontSize: 12, color: 'var(--mn-ink-3)' }}>
+        题目与知识点来源：cn-math-taxonomy（xiaoyang111222），CC BY-NC 4.0（
+        <a href="https://creativecommons.org/licenses/by-nc/4.0/deed.zh-hans" target="_blank" rel="noreferrer">许可证</a>）。
+      </p>
     </div>
   );
 }
